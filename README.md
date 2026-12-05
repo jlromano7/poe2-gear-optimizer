@@ -38,8 +38,9 @@ Here the weighted search is only the first filter:
    score with w = 0.5 (`--rank dps` uses 0.8, `--rank ehp` 0.2).
 
    With two slots (`--slots "Belt,Gloves"`), every pair within the budget is also equipped together and
-   recalculated. A pair is listed only if it beats both of its items alone. This finds two items that only work
-   together, for example when each one alone breaks a resistance the other one fixes.
+   recalculated, with no pre-selection. A pair is listed only if it beats each of its listings alone, in whichever
+   slot that listing does best (Ring 1 and Ring 2 share listings). This finds two items that only work together,
+   for example when each one alone breaks a resistance the other one fixes.
 
 **What DPS counts.** Only the part of the main skill selected in the build, as PoB's sidebar shows it. Some skills
 have alternative modes: Oil Barrage's empowered barrage replaces the normal attack, so adding the parts up would
@@ -116,6 +117,9 @@ Seller names and whispers are not kept.
 - Only as good as PoB's model of the items. Unique mechanics PoB doesn't model are scored as whatever PoB does
   model. Example: Cadiro's Gambit ("each arrow is a ... arrow") is scored as attack speed only.
 - Listings PoB can't calculate (e.g. a base newer than PoB 0.23.1) are skipped with a notice.
+- Listing mods are read from the same fields as PoB's own importer (explicit, fractured, desecrated, mutated,
+  crafted, plus enchant, rune and implicit), with their markers.
+- Boots must keep the current movement speed, also when re-ranking cached listings.
 - The search filter can still miss a good item that ranks low on the weighted sum and isn't the cheapest with the
   key stats. Raising `--fetch` recalculates more listings per search, at more requests.
 - PoB calculates the active weapon set only.

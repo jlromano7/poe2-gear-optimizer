@@ -19,7 +19,7 @@ to check by hand.
    that the character can wear (level requirement), that keeps the build feasible (elemental resistances not below
    the current ones, capped at 75; no new attribute shortfall; unreserved Spirit not below min(0, current)) and
    beats the current gear, ranked by w*ln(DPS) + (1-w)*ln(EHP) (--rank dps / balanced / ehp). A pair is listed only
-   if it beats both of its items alone.
+   if it beats each of its listings alone, in whichever slot that listing does best.
 DPS counts the part of the main skill selected in the build (PoB's sidebar); --stat-sets all adds every part, which
 is right only when they all hit (e.g. Ice Shot's arrow and shards), not for alternative modes. EHP is PoB's total
 EHP without its rounding steps ("smoothed"), so small upgrades rank smoothly; it can differ slightly from PoB's UI.
@@ -133,6 +133,24 @@ def unmark(s) -> str:
     return re.sub(r"\[[^|]+\|([^|\]]+)\]", r"\1", s)
 
 
+def mod_lines(it: dict, field: str, tag: str) -> list[str]:
+    """One PoB item-text line per mod line of a listing field. An entry can be a string or a dict with a
+    "description" and flags (fractured / crafted / mutated / desecrated), and can hold several lines."""
+    out = []
+    for x in it.get(field) or []:
+        flags = "".join(f"{{{f}}}" for f in ("fractured", "crafted", "mutated", "desecrated")
+                        if isinstance(x, dict) and x.get(f) and f"{{{f}}}" not in tag)
+        for line in unmark(x).split("\n"):
+            if line.strip():
+                out.append(tag + flags + line.strip())
+    return out
+
+
+def movement_speed(raw: str) -> int:
+    """Total '% increased Movement Speed' on an item's lines (0 if none)."""
+    return sum(int(x) for x in re.findall(r"(\d+)% increased Movement Speed", raw))
+
+
 def listing_to_raw(entry: dict) -> str:
     """Trade listing -> PoB item text (same fields as PoB2's TradeQueryRequests:FetchResultBlock)."""
     it = entry["item"]
@@ -154,10 +172,14 @@ def listing_to_raw(entry: dict) -> str:
     for r in it.get("requirements", []):
         if r.get("name") == "Level":
             lines.append(f"LevelReq: {r['values'][0][0]}")
-    ench, runes, imp, exp = (it.get(k) or [] for k in ("enchantMods", "runeMods", "implicitMods", "explicitMods"))
-    lines.append(f"Implicits: {len(ench) + len(runes) + len(imp)}")
-    lines += ["{enchant}" + unmark(x) for x in ench] + ["{enchant}{rune}" + unmark(x) for x in runes]
-    lines += [unmark(x) for x in imp] + [unmark(x) for x in exp]
+    implicit = mod_lines(it, "enchantMods", "{enchant}") + mod_lines(it, "runeMods", "{enchant}{rune}") + \
+        mod_lines(it, "implicitMods", "")
+    # explicit-type mods come in several fields; same fields and order as PoB's own importer (ImportTab.lua)
+    explicit = mod_lines(it, "fracturedMods", "{fractured}") + mod_lines(it, "explicitMods", "") + \
+        mod_lines(it, "desecratedMods", "{desecrated}") + mod_lines(it, "mutatedMods", "{mutated}") + \
+        mod_lines(it, "craftedMods", "{crafted}")
+    lines.append(f"Implicits: {len(implicit)}")
+    lines += implicit + explicit
     if it.get("corrupted"):
         lines.append("Corrupted")
     return "\n".join(lines)
@@ -229,7 +251,16 @@ class GearOpt:
                 end
                 return 1''')
             return [int(sel or 1)]
-        return [int(x) for x in arg.split(",") if x.strip()]
+        try:
+            want = [int(x) for x in arg.split(",") if x.strip()]
+        except ValueError:
+            sys.exit(f'--stat-sets: "selected", "all" or part numbers like 1,3 (got {self.stat_sets_arg!r})')
+        n = len(self.labels)
+        bad = [i for i in want if not 1 <= i <= n]
+        if not want or bad:
+            parts = ", ".join(f"{i} {lab}" for i, lab in enumerate(self.labels, 1))
+            sys.exit(f"--stat-sets: the main skill has parts {parts}; got {self.stat_sets_arg!r}")
+        return sorted(set(want))                    # each part counted once (1,1 would double it)
 
     def stat_set_text(self) -> str:
         if len(self.labels) <= 1:
@@ -247,8 +278,9 @@ class GearOpt:
         feasible() (hard limits), so a big DPS gain can never buy its way past a resistance / attribute / Spirit loss."""
         pen = sum(max(0.0, self.min_res[k] - m[k]) for k in ELE) * 0.02
         pen += max(0.0, m["AttrShortfall"] - self.max_short) * 0.05 + max(0.0, self.min_spirit - m["SpiritUnreserved"]) * 0.05
-        return w * math.log(max(m["EffectiveDPS"], 1e-9) / self.base["EffectiveDPS"]) + \
-            (1 - w) * math.log(max(m["TotalEHPSmooth"], 1e-9) / self.base["TotalEHPSmooth"]) - pen
+        # floors: a build whose main skill deals 0 DPS now (or 0 EHP) must not divide by zero
+        return w * math.log(max(m["EffectiveDPS"], 1e-9) / max(self.base["EffectiveDPS"], 1e-9)) + \
+            (1 - w) * math.log(max(m["TotalEHPSmooth"], 1e-9) / max(self.base["TotalEHPSmooth"], 1e-9)) - pen
 
     def feasible(self, m: dict) -> bool:
         """Hard limits for a purchase: elemental resistances not below the current ones (capped at 75), no new
@@ -303,9 +335,8 @@ class GearOpt:
         if not r or not r[2]:
             return None
         raw, base, q, cat, rarity, name, granted = r
-        ms = re.search(r"(\d+)% increased Movement Speed", raw)
         return {"slot": slot, "raw": raw, "base": base, "query": q, "category": cat, "rarity": rarity,
-                "name": name, "granted": granted, "ms": int(ms.group(1)) if (ms and slot == "Boots") else 0}
+                "name": name, "granted": granted, "ms": movement_speed(raw) if slot == "Boots" else 0}
 
     def eval_raw(self, slot: str, raw: str) -> dict:
         return self.metrics(self.o.eval_item_text(slot, raw))
@@ -447,12 +478,12 @@ def pair_states(g: GearOpt, s1: str, l1: list, s2: str, l2: list, max_price: flo
     return out
 
 
-def options(g: GearOpt, cands: dict, budget_ex: float, w: float, cap: int = 40) -> list:
-    """Every option within the budget, evaluated exactly: each single listing and, for two slots, each pair.
-    Kept only if feasible (resistances / attributes / Spirit) and better than the current gear by the ranking score.
-    Sorted by that score. Nothing is bought: this is a list to check by hand."""
-    pre = {s: sorted([c for c in lst if c["price_ex"] <= budget_ex], key=lambda c: -g.score(c["m"], w))[:cap]
-           for s, lst in cands.items() if lst}
+def options(g: GearOpt, cands: dict, budget_ex: float, w: float) -> list:
+    """Every option within the budget, evaluated exactly: each single listing and, for two slots, each pair (no
+    pre-selection: a pair's best item can rank low alone). Kept only if feasible (resistances / attributes / Spirit)
+    and better than the current gear by the ranking score. Sorted by that score. Nothing is bought: this is a list
+    to check by hand."""
+    pre = {s: [c for c in lst if c["price_ex"] <= budget_ex] for s, lst in cands.items() if lst}
     states = [({s: c}, c["m"]) for s, lst in pre.items() for c in lst]   # c["m"]: exact, listing on current build
     if len(pre) == 2:
         (s1, l1), (s2, l2) = pre.items()
@@ -463,11 +494,24 @@ def options(g: GearOpt, cands: dict, budget_ex: float, w: float, cap: int = 40) 
         if g.feasible(m) and gain > MIN_GAIN:
             out.append({"items": items, "m": m, "gain": gain, "price": sum(c["price_ex"] for c in items.values())})
     out.sort(key=lambda o: -o["gain"])
-    if len(pre) == 2:                       # a pair is listed only if it beats both of its items alone
-        single = {next(iter(o["items"].values()))["id"]: o["gain"] for o in out if len(o["items"]) == 1}
+    if len(pre) == 2:
+        # a pair is listed only if it beats each of its listings alone, in whichever slot that listing does best
+        # (Ring 1 and Ring 2 share listings and one ring can be worth more in one slot: buying just that ring and
+        # putting it there beats a dearer pair that is worse)
+        single = {}
+        for o in out:
+            if len(o["items"]) == 1:
+                lid = next(iter(o["items"].values()))["id"]
+                single[lid] = max(single.get(lid, -1e9), o["gain"])
         out = [o for o in out if len(o["items"]) == 1 or
                o["gain"] > max(single.get(c["id"], -1e9) for c in o["items"].values()) + MIN_GAIN]
     return out
+
+
+def pct(new: float, old: float) -> str:
+    if old <= 0:
+        return f"{old:.0f} -> {new:.0f}"
+    return f"{(new / old - 1) * 100:+.1f}%"
 
 
 def trade_link(league: str, c: dict) -> str:
@@ -596,6 +640,14 @@ def main():
     if any(too_high.values()):
         print(f"left out (level requirement above {g.level}): " +
               ", ".join(f"{s} {n}" for s, n in too_high.items() if n))
+    # boots: at least the current movement speed, checked here too (cached listings were searched against the boots
+    # equipped back then; PoB scores movement speed as nothing, so a slower pair could otherwise rank as an upgrade)
+    for s, info in infos.items():
+        if info["ms"]:
+            slow = [c for c in cands.get(s, []) if movement_speed(c["raw"]) < info["ms"]]
+            if slow:
+                cands[s] = [c for c in cands[s] if c not in slow]
+                print(f"left out (movement speed below the current {info['ms']}%): {s} {len(slow)}")
     w = RANKS[a.rank]
     opts = options(g, cands, budget_ex, w)
     print(f"\n{len(opts)} options better than the current gear (ranking: {a.rank}; feasible: resistances >= "
@@ -603,8 +655,8 @@ def main():
           f"Estimates from PoB; nothing is bought.")
     for i, o in enumerate(opts[:a.top], 1):
         m = o["m"]
-        print(f"\n[{i}] DPS {(m['EffectiveDPS'] / b['EffectiveDPS'] - 1) * 100:+.1f}%  "
-              f"EHP {(m['TotalEHPSmooth'] / b['TotalEHPSmooth'] - 1) * 100:+.1f}%  res {[round(m[k]) for k in ELE]}  "
+        print(f"\n[{i}] DPS {pct(m['EffectiveDPS'], b['EffectiveDPS'])}  "
+              f"EHP {pct(m['TotalEHPSmooth'], b['TotalEHPSmooth'])}  res {[round(m[k]) for k in ELE]}  "
               f"| {o['price'] / rates['exalted']:.2f} div")
         for s, c in o["items"].items():
             lost = f"  (replaces an item that grants {infos[s]['granted']})" if infos.get(s, {}).get("granted") else ""
