@@ -1,24 +1,28 @@
-"""Gear optimizer on the official PoE2 trade site: several upgrade packages within a budget.
+"""Gear upgrades for one slot (or two) from the official PoE2 trade site, estimated exactly in Path of Building 2.
 
-    python gear_trade.py builds/MyChar.xml --league "Standard" --skill 7 --budget 5 --slots Boots        # 1-2 slots
-    python gear_trade.py builds/MyChar.xml --league "Standard" --skill 7 --budget 5 --slots "Belt,Gloves"
-    python gear_trade.py builds/MyChar.xml --league "Standard" --skill 7 --budget 5 --cached  # all slots searched so far
+    python gear_trade.py builds/MyChar.xml --league "Standard" --skill 7 --budget 5 --slots Boots
+    python gear_trade.py builds/MyChar.xml --league "Standard" --skill 7 --budget 5 --slots "Belt,Gloves"   # + pairs
+    python gear_trade.py builds/MyChar.xml --league "Standard" --skill 7 --budget 5 --slots Boots --cached
 
-1. Candidates for the 1-2 slots of this run (--slots; Ring 1 + Ring 2 count as one; empty armour / jewellery slots
-   use their highest-level base only for the weight filter). Earlier runs stay in the cache, so --cached combines
-   every slot searched so far. Per slot, two searches, each run for
-   listings priced in exalted and in divine (<= budget):
+Nothing is bought: the output is a ranked list of listings (trade search link, price, estimated DPS / EHP change)
+to check by hand.
+1. Candidates for the slot of this run (--slots; two slots also list pairs; Ring 1 + Ring 2 count as one search;
+   empty armour / jewellery slots use their highest-level base only for the weight filter). Two searches, each run
+   for listings priced in exalted and in divine (<= budget):
    a. weighted: the trade site's "weighted sum" stat group, sorted by it. Weights are ONLY a search filter: the score
       change of each affix at mid roll on a blank item of the slot's base, one at a time (PoB's Trader idea);
    b. the cheapest listings that have the key stats of the best item found in (a), relaxed until enough match.
    Every listing fetched is then recalculated exactly in PoB (whole character with that item in the slot): the
    weights decide what to look at, the exact recalculation decides what is good. Hard requirements: boots keep at
    least the current movement speed (PoB scores it as nothing); the slot's item category (bow stays a bow).
-2. Packages: from the current gear, repeatedly buy the upgrade with the best score gain per exalted (or, in the
-   "gain" variant, the best gain) that still fits the budget, re-evaluating everything exactly on top of what was
-   already bought (resistance caps, attributes and Spirit interact across slots). Objectives: DPS-heavy, balanced,
-   EHP-heavy; full and half budget. Constraints: elemental resistances never below the current ones (capped at 75),
-   no new attribute shortfall, unreserved Spirit not below min(0, current).
+2. Options: every listing within the budget (and, for two slots, every pair, equipped together and recalculated)
+   that the character can wear (level requirement), that keeps the build feasible (elemental resistances not below
+   the current ones, capped at 75; no new attribute shortfall; unreserved Spirit not below min(0, current)) and
+   beats the current gear, ranked by w*ln(DPS) + (1-w)*ln(EHP) (--rank dps / balanced / ehp). A pair is listed only
+   if it beats both of its items alone.
+DPS counts the part of the main skill selected in the build (PoB's sidebar); --stat-sets all adds every part, which
+is right only when they all hit (e.g. Ice Shot's arrow and shards), not for alternative modes. EHP is PoB's total
+EHP without its rounding steps ("smoothed"), so small upgrades rank smoothly; it can differ slightly from PoB's UI.
 Trade access: an OAuth access token in the environment variable POE2_TRADE_TOKEN (sent as "Authorization: Bearer"),
 or your session cookie in POESESSID. The token / cookie is passed to curl on stdin, never on the command line, and is
 never printed. Requests follow GGG's X-Rate-Limit headers (never faster). Seller names are not kept.
@@ -58,8 +62,7 @@ TRADE = "https://www.pathofexile.com/api/trade2"
 ELE = ("FireResist", "ColdResist", "LightningResist")
 MS_STAT = "explicit.stat_2250533757"            # "#% increased Movement Speed"
 DEFAULT_SLOTS = ("Weapon 1", "Weapon 2", "Helmet", "Body Armour", "Gloves", "Boots", "Amulet", "Ring 1", "Ring 2", "Belt")
-OBJECTIVES = (("DPS", 0.8), ("balanced", 0.5), ("EHP", 0.2))
-MAX_SEARCH_SLOTS = 2                             # slots searched per run (Ring 1 + Ring 2 count as one)
+MAX_SEARCH_SLOTS = 2                             # 1 slot per run, or 2 for pairs (Ring 1 + Ring 2: one search)
 
 
 # ----- trade site client ----------------------------------------------------------------------------------------
@@ -180,11 +183,13 @@ KEYS = ("EffectiveDPS", "TotalEHPSmooth", "FireResist", "ColdResist", "Lightning
 
 
 class GearOpt:
-    def __init__(self, build_xml: Path, skill: int | None):
+    def __init__(self, build_xml: Path, skill: int | None, stat_sets: str = "selected"):
         self.xml = build_xml.read_text(encoding="utf-8")
         self.e = PoBEngine()
         self.skill = skill
+        self.stat_sets_arg = stat_sets
         self.reload()
+        self.level = int(self.e.lua.execute("return build.characterLevel") or 1)
         self.base = self.metrics(self.o.eval([], []))
         self.min_res = {k: min(75.0, self.base[k]) for k in ELE}
         self.min_spirit = min(0.0, self.base["SpiritUnreserved"])
@@ -197,17 +202,77 @@ class GearOpt:
         if self.skill:
             self.o.set_main_skill(self.skill)
         self.o.single_pass = True
-        self.o.reset()
+        self.labels = self.o.stat_set_labels()
+        self.stat_sets = self._resolve_stat_sets()
+        self.o.set_stat_sets(self.stat_sets)        # None = all; also resets
+
+    def _resolve_stat_sets(self) -> list[int] | None:
+        """Which parts (stat sets) of the main skill count. Default: the one selected in the build, as PoB's sidebar
+        shows it; several parts of one skill can be alternative modes (Oil Barrage's empowered barrage replaces the
+        normal attack), so adding them up is an explicit choice (--stat-sets all, or e.g. 1,2)."""
+        arg = (self.stat_sets_arg or "selected").strip().lower()
+        if len(self.labels) <= 1 or arg == "all":
+            return None
+        if arg == "selected":
+            sel = self.e.lua.execute('''
+                local grp = build.skillsTab.socketGroupList[build.mainSocketGroup]
+                if not grp then return 1 end
+                local idx, n = grp.mainActiveSkill or 1, 0
+                for _, gem in ipairs(grp.gemList) do
+                  if gem.gemData and not gem.gemData.grantedEffect.support then
+                    n = n + 1
+                    if n == idx then
+                      local ss = gem.statSet or {}
+                      return ss[gem.gemData.grantedEffect.id] or ss.index or 1
+                    end
+                  end
+                end
+                return 1''')
+            return [int(sel or 1)]
+        return [int(x) for x in arg.split(",") if x.strip()]
+
+    def stat_set_text(self) -> str:
+        if len(self.labels) <= 1:
+            return ""
+        use = self.stat_sets or list(range(1, len(self.labels) + 1))
+        return "skill parts counted: " + " + ".join(f"{i} {self.labels[i - 1]}" for i in use if i <= len(self.labels)) + \
+            f" (of {len(self.labels)}; --stat-sets)"
 
     @staticmethod
     def metrics(m: dict) -> dict:
         return {k: float(m.get(k) or 0) for k in KEYS}
 
     def score(self, m: dict, w: float) -> float:
+        """Ranking score. The penalties only steer the weight filter of the searches; packages must also pass
+        feasible() (hard limits), so a big DPS gain can never buy its way past a resistance / attribute / Spirit loss."""
         pen = sum(max(0.0, self.min_res[k] - m[k]) for k in ELE) * 0.02
         pen += max(0.0, m["AttrShortfall"] - self.max_short) * 0.05 + max(0.0, self.min_spirit - m["SpiritUnreserved"]) * 0.05
         return w * math.log(max(m["EffectiveDPS"], 1e-9) / self.base["EffectiveDPS"]) + \
             (1 - w) * math.log(max(m["TotalEHPSmooth"], 1e-9) / self.base["TotalEHPSmooth"]) - pen
+
+    def feasible(self, m: dict) -> bool:
+        """Hard limits for a purchase: elemental resistances not below the current ones (capped at 75), no new
+        attribute shortfall, unreserved Spirit not below min(0, current)."""
+        return all(m[k] >= self.min_res[k] - 1e-6 for k in ELE) and m["AttrShortfall"] <= self.max_short + 1e-6 \
+            and m["SpiritUnreserved"] >= self.min_spirit - 1e-6
+
+    def wearable(self, raw: str) -> bool:
+        """The item's level requirement against the character's level (PoB reads it but does not enforce it)."""
+        mm = re.search(r"^LevelReq: (\d+)", raw, re.M)
+        return not mm or int(mm.group(1)) <= self.level
+
+    def slot_item_id(self, slot: str) -> int:
+        return int(self.e.lua.execute(f"local s = build.itemsTab.slots[ [[{slot}]] ]; return s and s.selItemId or 0") or 0)
+
+    def restore_slot(self, slot: str, item_id: int):
+        """Put back the item a slot had (0 = empty) and recalculate."""
+        self.e.lua.execute(f'''
+            local it = build.itemsTab
+            it.slots[ [[{slot}]] ]:SetSelItemId({int(item_id)})
+            it:PopulateSlots()
+            build.buildFlag = true
+            runCallback("OnFrame")''')
+        self.o.reset()
 
     def slot_info(self, slot: str) -> dict | None:
         r = self.e.lua.execute(f'''
@@ -244,6 +309,16 @@ class GearOpt:
 
     def eval_raw(self, slot: str, raw: str) -> dict:
         return self.metrics(self.o.eval_item_text(slot, raw))
+
+    def try_eval(self, slot: str, raw: str) -> dict | None:
+        """eval_raw, or None if PoB can't calculate the item (e.g. a base this PoB version doesn't know)."""
+        try:
+            return self.eval_raw(slot, raw)
+        except Exception as ex:                       # lupa.LuaError
+            name = " / ".join(raw.split("\n")[1:3])
+            print(f"   skipped (PoB can't calculate it: {str(ex).splitlines()[0][:120]}): {name}")
+            self.o.reset()
+            return None
 
     def query_mods(self, category: str) -> list[dict]:
         if category not in self._qm:
@@ -304,8 +379,12 @@ def collect(g: GearOpt, tr: Trade, info: dict, budget_ex: float, rates: dict, fe
                 if p is None or p > budget_ex:
                     continue
                 raw = listing_to_raw(entry)
+                m = g.try_eval(slot, raw)
+                if m is None:
+                    continue
+                price = (entry.get("listing") or {}).get("price") or {}
                 found.append({"id": entry["id"], "slot": slot, "raw": raw, "price_ex": p, "how": label,
-                              "m": g.eval_raw(slot, raw)})
+                              "amount": price.get("amount"), "currency": price.get("currency"), "qid": qid, "m": m})
         log(f"   {slot}: {label}: {total_all} match, {n_all} recalculated")
 
     best_w = {}
@@ -346,131 +425,196 @@ def collect(g: GearOpt, tr: Trade, info: dict, budget_ex: float, rates: dict, fe
     return found
 
 
-# ----- packages -------------------------------------------------------------------------------------------------------
-def package(g: GearOpt, cands: dict, budget_ex: float, w: float, by: str, top_n: int = 25) -> dict:
-    """Greedy purchase plan: each step buys the upgrade with the best gain per exalted ("ratio") or the best gain
-    ("gain") that fits the remaining budget, re-evaluated exactly on top of what was bought. One item per slot; a
-    listing is bought once (rings share a pool)."""
-    g.reload()
-    chosen, spent, used = {}, 0.0, set()
-    pre = {s: sorted(lst, key=lambda c: -g.score(c["m"], w))[:top_n] for s, lst in cands.items()}
-    cur = g.metrics(g.o.eval([], []))
-    f_cur = g.score(cur, w)
-    while True:
-        best = None
-        for slot, lst in pre.items():
-            if slot in chosen:
+# ----- candidates within the budget: single items, and pairs with --slots A,B ----------------------------------------
+MIN_GAIN = 0.002                                 # score gain below this is not worth listing
+RANKS = {"dps": 0.8, "balanced": 0.5, "ehp": 0.2}
+
+
+def pair_states(g: GearOpt, s1: str, l1: list, s2: str, l2: list, max_price: float) -> list:
+    """Exact metrics of every (c1 in s1, c2 in s2) that fits max_price: c1 is equipped for real, c2 evaluated on top,
+    then s1 gets its item back. Pairs matter when neither item helps alone (e.g. they swap resistances)."""
+    out, keep = [], g.slot_item_id(s1)
+    try:
+        for c1 in l1:
+            l2_ok = [c2 for c2 in l2 if c2["id"] != c1["id"] and c1["price_ex"] + c2["price_ex"] <= max_price]
+            if not l2_ok:
                 continue
-            for c in lst:
-                if c["id"] in used or spent + c["price_ex"] > budget_ex:
-                    continue
-                m = g.eval_raw(slot, c["raw"])
-                gain = g.score(m, w) - f_cur
-                if gain <= 0.002:
-                    continue
-                val = gain / max(c["price_ex"], 1.0) if by == "ratio" else gain
-                if best is None or val > best[0]:
-                    best = (val, slot, c, m, gain)
-        if best is None:
-            break
-        _, slot, c, m, gain = best
-        g.o.commit_item_text(slot, c["raw"])
-        chosen[slot] = c
-        used.add(c["id"])
-        spent += c["price_ex"]
-        cur, f_cur = m, g.score(m, w)
-    return {"w": w, "by": by, "budget": budget_ex, "spent": spent, "items": chosen, "m": cur, "score": f_cur}
+            g.o.commit_item_text(s1, c1["raw"])
+            for c2 in l2_ok:
+                out.append(({s1: c1, s2: c2}, g.eval_raw(s2, c2["raw"])))
+    finally:
+        g.restore_slot(s1, keep)
+    return out
+
+
+def options(g: GearOpt, cands: dict, budget_ex: float, w: float, cap: int = 40) -> list:
+    """Every option within the budget, evaluated exactly: each single listing and, for two slots, each pair.
+    Kept only if feasible (resistances / attributes / Spirit) and better than the current gear by the ranking score.
+    Sorted by that score. Nothing is bought: this is a list to check by hand."""
+    pre = {s: sorted([c for c in lst if c["price_ex"] <= budget_ex], key=lambda c: -g.score(c["m"], w))[:cap]
+           for s, lst in cands.items() if lst}
+    states = [({s: c}, c["m"]) for s, lst in pre.items() for c in lst]   # c["m"]: exact, listing on current build
+    if len(pre) == 2:
+        (s1, l1), (s2, l2) = pre.items()
+        states += pair_states(g, s1, l1, s2, l2, budget_ex)
+    f0, out = g.score(g.base, w), []
+    for items, m in states:
+        gain = g.score(m, w) - f0
+        if g.feasible(m) and gain > MIN_GAIN:
+            out.append({"items": items, "m": m, "gain": gain, "price": sum(c["price_ex"] for c in items.values())})
+    out.sort(key=lambda o: -o["gain"])
+    if len(pre) == 2:                       # a pair is listed only if it beats both of its items alone
+        single = {next(iter(o["items"].values()))["id"]: o["gain"] for o in out if len(o["items"]) == 1}
+        out = [o for o in out if len(o["items"]) == 1 or
+               o["gain"] > max(single.get(c["id"], -1e9) for c in o["items"].values()) + MIN_GAIN]
+    return out
+
+
+def trade_link(league: str, c: dict) -> str:
+    """The trade search that found the listing (GGG has no per-listing link): look for the item name and price."""
+    return f"https://www.pathofexile.com/trade2/search/poe2/{urllib.parse.quote(league)}/{c['qid']}" if c.get("qid") else "-"
+
+
+def item_name(c: dict) -> str:
+    lines = c["raw"].split("\n")
+    return f"{lines[1]} / {lines[2]}" if len(lines) > 2 and not lines[2].startswith(("Item Level", "Armour", "Evasion")) \
+        else lines[1]
+
+
+def price_text(c: dict) -> str:
+    if c.get("amount") is not None and c.get("currency"):
+        return f"{c['amount']:g} {c['currency']}"
+    return f"{c['price_ex']:.0f} exalted"
+
+
+# ----- cache: listings per slot, with the league and the original price --------------------------------------------
+def load_cache(path: Path, league: str) -> dict:
+    if not path.exists():
+        return {}
+    d = json.loads(path.read_text(encoding="utf-8"))
+    if d.get("version") != 2:
+        print(f"(ignoring {path.name}: written by an older version, without the league)")
+        return {}
+    if d.get("league") != league:
+        print(f"(ignoring {path.name}: listings from league {d.get('league')!r}, not {league!r})")
+        return {}
+    return d.get("slots", {})
+
+
+def save_cache(path: Path, league: str, slots: dict):
+    path.write_text(json.dumps({"version": 2, "league": league, "slots": slots}, ensure_ascii=False), encoding="utf-8")
+
+
+def reprice(c: dict, rates: dict) -> dict:
+    """Original amount + currency -> exalted with the current rates (cached listings keep the price they were
+    listed at, not an old conversion)."""
+    if c.get("amount") is not None and c.get("currency"):
+        p = price_ex({"listing": {"price": {"amount": c["amount"], "currency": c["currency"]}}}, rates)
+        if p is not None:
+            c["price_ex"] = p
+    return c
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("build")
     ap.add_argument("--skill", type=int)
-    ap.add_argument("--budget", type=float, required=True, help="total budget in divine")
+    ap.add_argument("--budget", type=float, required=True, help="budget in divine (for one item, or a pair)")
     ap.add_argument("--slots", default=None,
-                    help=f'1 or {MAX_SEARCH_SLOTS} slots to search, comma-separated, e.g. "Boots" or "Belt,Gloves" '
-                         '(Ring 1 + Ring 2 count as one: same listings). With --cached: any cached slots (default all)')
+                    help=f'the slot to search, e.g. "Boots", or two for pairs, e.g. "Belt,Gloves" '
+                         '(Ring 1 + Ring 2 count as one search: same listings)')
     ap.add_argument("--league", required=True, help='trade league, e.g. "Standard"')
+    ap.add_argument("--rank", choices=sorted(RANKS), default="balanced",
+                    help="ranking: dps (w 0.8), balanced (0.5), ehp (0.2) of w*ln(DPS) + (1-w)*ln(EHP)")
+    ap.add_argument("--top", type=int, default=10, help="options shown")
+    ap.add_argument("--stat-sets", default="selected",
+                    help='parts of the main skill that count: "selected" (as in the build, default), "all", or e.g. 1,3')
     ap.add_argument("--fetch", type=int, default=10, help="listings recalculated per search (10 = one fetch request per currency)")
     ap.add_argument("--status", default="online", help="trade status: online / securable / any ...")
-    ap.add_argument("--cached", action="store_true", help="reuse the listings of the last run (no trade requests)")
+    ap.add_argument("--cached", action="store_true", help="reuse the listings already found for these slots (no requests)")
     a = ap.parse_args()
     build = Path(a.build).resolve()
     char, league = build.stem, a.league
     rates_file = ROOT / "data" / "ninja_runes.json"
     if not rates_file.exists():
         sys.exit("data/ninja_runes.json missing: run  python fetch_ninja.py --league \"<league>\"  first")
-    rates = json.loads(rates_file.read_text(encoding="utf-8"))["rates_per_divine"]
+    rd = json.loads(rates_file.read_text(encoding="utf-8"))
+    if rd.get("league") and rd["league"] != league:
+        sys.exit(f"exchange rates are for league {rd['league']!r}: run  python fetch_ninja.py --league \"{league}\"")
+    rates = rd["rates_per_divine"]
     budget_ex = a.budget * rates["exalted"]
     cache = ROOT / "cache" / f"gear_{build.stem}_candidates.json"
     cache.parent.mkdir(exist_ok=True)
     t0 = time.time()
 
-    g = GearOpt(build, a.skill)
+    g = GearOpt(build, a.skill, a.stat_sets)
     b = g.base
-    print(f"{char} ({league}) | DPS {b['EffectiveDPS']:.0f}  EHP {b['TotalEHPSmooth']:.0f}  res {[round(b[k]) for k in ELE]}"
-          f" | budget {a.budget:g} div = {budget_ex:.0f} ex")
-    slots = [s.strip() for s in a.slots.split(",")] if a.slots else list(DEFAULT_SLOTS)
+    print(f"{char} ({league}) level {g.level} | DPS {b['EffectiveDPS']:.0f}  EHP (smoothed) {b['TotalEHPSmooth']:.0f}"
+          f"  res {[round(b[k]) for k in ELE]} | budget {a.budget:g} div = {budget_ex:.0f} ex")
+    if g.stat_set_text():
+        print("   " + g.stat_set_text())
+    slots = [s.strip() for s in a.slots.split(",")] if a.slots else []
     infos = {s: g.slot_info(s) for s in slots}
     infos = {s: i for s, i in infos.items() if i and i["query"]}
-    if not a.cached:
-        # one run searches 1-2 slots: ~11 trade requests each, a minute or less instead of several
-        searches = {i["query"] if s.startswith("Ring") else s for s, i in infos.items()}
-        if not a.slots or len(searches) > MAX_SEARCH_SLOTS:
-            print(f"\nSearch 1 or {MAX_SEARCH_SLOTS} slots per run, e.g. --slots Boots  or  --slots \"Belt,Gloves\" "
-                  "(Ring 1 + Ring 2 count as one). Earlier runs stay cached: --cached builds packages over all of them.")
-            for s in DEFAULT_SLOTS:
-                i = g.slot_info(s)
-                if i and i["query"]:
-                    print(f"   {s:12s} {i['name']} ({i['rarity']})")
-            sys.exit(2)
-    if a.cached and cache.exists():
-        cands = {s: v for s, v in json.loads(cache.read_text(encoding="utf-8")).items() if s in infos}
-        for s, lst in cands.items():                   # rescore with this build (listings stay as found)
-            for c in lst:
-                c["m"] = g.eval_raw(s, c["raw"])
+    if not infos or len(infos) > MAX_SEARCH_SLOTS:
+        print(f"\nOne slot per run (--slots Boots), or two for pairs (--slots \"Belt,Gloves\"). Slots:")
+        for s in DEFAULT_SLOTS:
+            i = g.slot_info(s)
+            if i and i["query"]:
+                print(f"   {s:12s} {i['name']} ({i['rarity']})")
+        sys.exit(2)
+
+    stored = load_cache(cache, league)
+    if a.cached:
+        missing = [s for s in infos if s not in stored]
+        if missing:
+            sys.exit(f"--cached: no listings cached for {', '.join(missing)} in league {league!r}: search them first")
+        cands = {}
+        for s in infos:                                # rescore with this build (listings stay as found)
+            cands[s] = []
+            for c in stored[s]:
+                c["m"] = g.try_eval(s, c["raw"])
+                if c["m"] is not None:
+                    cands[s].append(reprice(c, rates))
     else:
         tr = Trade(league)
         cands, by_query = {}, {}
         for s, info in infos.items():
             if info["query"] in by_query and s.startswith("Ring"):
                 src = by_query[info["query"]]          # Ring 2 shares Ring 1's listings, rescored in its own slot
-                cands[s] = [dict(c, slot=s, m=g.eval_raw(s, c["raw"])) for c in cands[src]]
+                cands[s] = [dict(c, slot=s, m=m) for c in cands[src] if (m := g.try_eval(s, c["raw"])) is not None]
                 continue
             print(f"{s}: {info['name']} ({info['rarity']}){' | grants ' + info['granted'] if info['granted'] else ''}")
             cands[s] = collect(g, tr, info, budget_ex, rates, a.fetch, a.status, print)
             by_query[info["query"]] = s
-        old = json.loads(cache.read_text(encoding="utf-8")) if cache.exists() else {}
-        old.update(cands)                                  # a partial run (--slots) adds to the cache, never wipes it
-        cache.write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
-        print(f"{sum(len(v) for v in cands.values())} listings, {tr.calls} trade requests, {time.time() - t0:.0f} s -> {cache}")
+        stored.update(cands)
+        save_cache(cache, league, stored)
+        print(f"{sum(len(v) for v in cands.values())} listings, {tr.calls} trade requests, {time.time() - t0:.0f} s")
 
-    plans = []
-    for label, w in OBJECTIVES:
-        for frac in (1.0, 0.5):
-            for by in ("ratio", "gain"):
-                p = package(g, cands, budget_ex * frac, w, by)
-                p["label"] = f"{label}, {'full' if frac == 1 else 'half'} budget, best {'per exalted' if by == 'ratio' else 'gain'}"
-                plans.append(p)
-    # distinct packages only
-    seen, out = set(), []
-    for p in plans:
-        key = tuple(sorted((s, c["id"]) for s, c in p["items"].items()))
-        if key and key not in seen:
-            seen.add(key)
-            out.append(p)
-    print(f"\n{len(out)} distinct packages:")
-    for i, p in enumerate(out, 1):
-        m = p["m"]
-        print(f"\n[{i}] {p['label']}: {p['spent']:.0f} ex ({p['spent'] / rates['exalted']:.2f} div) | "
-              f"DPS {(m['EffectiveDPS'] / b['EffectiveDPS'] - 1) * 100:+.1f}%  EHP {(m['TotalEHPSmooth'] / b['TotalEHPSmooth'] - 1) * 100:+.1f}%"
-              f"  res {[round(m[k]) for k in ELE]}")
-        for s, c in p["items"].items():
-            name = c["raw"].split("\n")[1] + " / " + c["raw"].split("\n")[2] if c["raw"].count("\n") > 2 else s
+    too_high = {s: sum(1 for c in lst if not g.wearable(c["raw"])) for s, lst in cands.items()}
+    cands = {s: [c for c in lst if g.wearable(c["raw"])] for s, lst in cands.items()}
+    if any(too_high.values()):
+        print(f"left out (level requirement above {g.level}): " +
+              ", ".join(f"{s} {n}" for s, n in too_high.items() if n))
+    w = RANKS[a.rank]
+    opts = options(g, cands, budget_ex, w)
+    print(f"\n{len(opts)} options better than the current gear (ranking: {a.rank}; feasible: resistances >= "
+          f"{[round(g.min_res[k]) for k in ELE]}, no new attribute shortfall, Spirit >= {g.min_spirit:g}). "
+          f"Estimates from PoB; nothing is bought.")
+    for i, o in enumerate(opts[:a.top], 1):
+        m = o["m"]
+        print(f"\n[{i}] DPS {(m['EffectiveDPS'] / b['EffectiveDPS'] - 1) * 100:+.1f}%  "
+              f"EHP {(m['TotalEHPSmooth'] / b['TotalEHPSmooth'] - 1) * 100:+.1f}%  res {[round(m[k]) for k in ELE]}  "
+              f"| {o['price'] / rates['exalted']:.2f} div")
+        for s, c in o["items"].items():
             lost = f"  (replaces an item that grants {infos[s]['granted']})" if infos.get(s, {}).get("granted") else ""
-            print(f"     {s:12s} {c['price_ex']:7.0f} ex  {name}{lost}")
-    (ROOT / "cache" / f"gear_{build.stem}_packages.json").write_text(json.dumps(
-        [{k: v for k, v in p.items()} for p in out], ensure_ascii=False, indent=1), encoding="utf-8")
+            print(f"     {s:12s} {price_text(c):>14s}  {item_name(c)}{lost}")
+            print(f"     {'':12s} {trade_link(league, c)}")
+    (ROOT / "cache" / f"gear_{build.stem}_options.json").write_text(json.dumps(
+        [{"items": {s: {k: c[k] for k in ("id", "raw", "price_ex", "amount", "currency", "qid") if k in c}
+                    for s, c in o["items"].items()},
+          "m": o["m"], "gain": o["gain"], "price_ex": o["price"]} for o in opts], ensure_ascii=False, indent=1),
+        encoding="utf-8")
 
 
 if __name__ == "__main__":
