@@ -1,0 +1,7 @@
+pob
+.venv/
+cache/
+builds/
+__pycache__/
+*.pyc
+data/*.json
