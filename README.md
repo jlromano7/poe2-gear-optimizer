@@ -35,9 +35,10 @@ Here the weighted search is only the first filter:
 Empty armour and jewellery slots are searched too. They use the highest-level base the character can wear, only for
 the weight filter.
 
-About 11 trade requests per slot. Requests follow GGG's `X-Rate-Limit-*` headers and never go faster.
-A full character (9 slots) takes about 5 minutes, mostly waiting on rate limits. `--cached` re-scores the listings
-already found without any request.
+Each run searches only 1 or 2 slots (`--slots`; Ring 1 + Ring 2 count as one, since they share listings): about
+11 trade requests per slot, 20–60 s. Requests follow GGG's `X-Rate-Limit-*` headers and never go faster.
+Every run adds its listings to the cache, and `--cached` builds packages over all slots searched so far without any
+request, so several small runs add up to a whole character.
 
 ## Example
 
@@ -77,13 +78,16 @@ respect GGG's API terms.
 Export your character from PoB2 as XML (or save the build file), then:
 
 ```
-python gear_trade.py builds/MyChar.xml --league "Standard" --skill 7 --budget 5
+python gear_trade.py builds/MyChar.xml --league "Standard" --skill 7 --budget 5 --slots Boots
+python gear_trade.py builds/MyChar.xml --league "Standard" --skill 7 --budget 5 --slots "Belt,Gloves"
+python gear_trade.py builds/MyChar.xml --league "Standard" --skill 7 --budget 5 --slots "Ring 1,Ring 2"
 python gear_trade.py builds/MyChar.xml --league "Standard" --skill 7 --budget 5 --cached
-python gear_trade.py builds/MyChar.xml --league "Standard" --skill 7 --budget 2 --slots "Boots,Belt,Ring 1,Ring 2"
 ```
 
 - `--skill N`: the socket group of the main skill, as in PoB's sidebar list.
-- `--slots`: limit the search; partial runs add to the cache instead of replacing it.
+- `--slots`: the 1 or 2 slots to search this run. Without it, the script lists the slots and their current items.
+- `--cached`: no requests; packages over every slot in the cache (or the ones given with `--slots`). Listings get
+  stale, so search again before buying.
 - `--fetch`: listings recalculated per search (default 10).
 
 Listings are cached in `cache/`. Seller names and whispers are not kept.

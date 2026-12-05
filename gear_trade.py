@@ -1,10 +1,12 @@
 """Gear optimizer on the official PoE2 trade site: several upgrade packages within a budget.
 
-    python gear_trade.py builds/MyChar.xml --league "Standard" --skill 7 --budget 5          # budget in divine
-    python gear_trade.py builds/MyChar.xml --league "Standard" --skill 7 --budget 5 --cached # reuse the listings found
+    python gear_trade.py builds/MyChar.xml --league "Standard" --skill 7 --budget 5 --slots Boots        # 1-2 slots
+    python gear_trade.py builds/MyChar.xml --league "Standard" --skill 7 --budget 5 --slots "Belt,Gloves"
+    python gear_trade.py builds/MyChar.xml --league "Standard" --skill 7 --budget 5 --cached  # all slots searched so far
 
-1. Candidates per slot (every equipped weapon slot and every armour / jewellery slot, empty ones included, or
-   --slots; an empty slot uses its highest-level base only for the weight filter). Two searches, each run for
+1. Candidates for the 1-2 slots of this run (--slots; Ring 1 + Ring 2 count as one; empty armour / jewellery slots
+   use their highest-level base only for the weight filter). Earlier runs stay in the cache, so --cached combines
+   every slot searched so far. Per slot, two searches, each run for
    listings priced in exalted and in divine (<= budget):
    a. weighted: the trade site's "weighted sum" stat group, sorted by it. Weights are ONLY a search filter: the score
       change of each affix at mid roll on a blank item of the slot's base, one at a time (PoB's Trader idea);
@@ -57,6 +59,7 @@ ELE = ("FireResist", "ColdResist", "LightningResist")
 MS_STAT = "explicit.stat_2250533757"            # "#% increased Movement Speed"
 DEFAULT_SLOTS = ("Weapon 1", "Weapon 2", "Helmet", "Body Armour", "Gloves", "Boots", "Amulet", "Ring 1", "Ring 2", "Belt")
 OBJECTIVES = (("DPS", 0.8), ("balanced", 0.5), ("EHP", 0.2))
+MAX_SEARCH_SLOTS = 2                             # slots searched per run (Ring 1 + Ring 2 count as one)
 
 
 # ----- trade site client ----------------------------------------------------------------------------------------
@@ -384,7 +387,9 @@ def main():
     ap.add_argument("build")
     ap.add_argument("--skill", type=int)
     ap.add_argument("--budget", type=float, required=True, help="total budget in divine")
-    ap.add_argument("--slots", default=None, help="comma-separated slot names (default: every equipped one)")
+    ap.add_argument("--slots", default=None,
+                    help=f'1 or {MAX_SEARCH_SLOTS} slots to search, comma-separated, e.g. "Boots" or "Belt,Gloves" '
+                         '(Ring 1 + Ring 2 count as one: same listings). With --cached: any cached slots (default all)')
     ap.add_argument("--league", required=True, help='trade league, e.g. "Standard"')
     ap.add_argument("--fetch", type=int, default=10, help="listings recalculated per search (10 = one fetch request per currency)")
     ap.add_argument("--status", default="online", help="trade status: online / securable / any ...")
@@ -408,6 +413,17 @@ def main():
     slots = [s.strip() for s in a.slots.split(",")] if a.slots else list(DEFAULT_SLOTS)
     infos = {s: g.slot_info(s) for s in slots}
     infos = {s: i for s, i in infos.items() if i and i["query"]}
+    if not a.cached:
+        # one run searches 1-2 slots: ~11 trade requests each, a minute or less instead of several
+        searches = {i["query"] if s.startswith("Ring") else s for s, i in infos.items()}
+        if not a.slots or len(searches) > MAX_SEARCH_SLOTS:
+            print(f"\nSearch 1 or {MAX_SEARCH_SLOTS} slots per run, e.g. --slots Boots  or  --slots \"Belt,Gloves\" "
+                  "(Ring 1 + Ring 2 count as one). Earlier runs stay cached: --cached builds packages over all of them.")
+            for s in DEFAULT_SLOTS:
+                i = g.slot_info(s)
+                if i and i["query"]:
+                    print(f"   {s:12s} {i['name']} ({i['rarity']})")
+            sys.exit(2)
     if a.cached and cache.exists():
         cands = {s: v for s, v in json.loads(cache.read_text(encoding="utf-8")).items() if s in infos}
         for s, lst in cands.items():                   # rescore with this build (listings stay as found)
